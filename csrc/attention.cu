@@ -41,8 +41,8 @@ __global__ void flash_attention_kernel(const float* __restrict__ Q,
     float* K_smem = Q_smem + kBr * D_pad;
     float* V_smem = K_smem + kBc * D_pad;
 
-    int bh = blockIdx.y;
-    int q_block_start = blockIdx.x * kBr;
+    int bh = blockIdx.x;  // grid.x carries batch*head (up to 2^31-1), grid.y the query blocks
+    int q_block_start = blockIdx.y * kBr;
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
@@ -235,7 +235,7 @@ torch::Tensor flash_attention_cuda(torch::Tensor Q,
     size_t smem_bytes = static_cast<size_t>(kBr + 2 * kBc) * D_pad * sizeof(float);
 
     dim3 block(kThreads);
-    dim3 grid((N_q + kBr - 1) / kBr, BH);
+    dim3 grid(BH, (N_q + kBr - 1) / kBr);
 
     flash_attention_kernel<<<grid, block, smem_bytes>>>(
         Q.data_ptr<float>(),

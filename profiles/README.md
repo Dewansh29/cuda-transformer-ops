@@ -13,6 +13,6 @@ After profiling on the Tesla T4, record the extracted Nsight Compute metrics bel
 | `smem_padded_matmul` | `2048x2048` | TBD | TBD | TBD | TBD | TBD | TBD |
 | `double_buffered_matmul` | `2048x2048` | TBD | TBD | TBD | TBD | TBD | TBD |
 | `softmax` | `2048x2048` | TBD | TBD | TBD | TBD | TBD | Memory-Bound (3 passes) |
-| `gelu_tanh_vec4` | `2048x2048` | TBD | TBD | TBD | TBD | TBD | Memory-Bound |
+| `gelu` (tanh, vectorized) | `2048x2048` | TBD | TBD | TBD | TBD | TBD | Memory-Bound |
 | `flash_attention` | `4x8x2048x64` | TBD | TBD | TBD | TBD | TBD | TBD |
 
