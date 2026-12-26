@@ -19,6 +19,7 @@ setup(
                 "csrc/matmul.cu",
                 "csrc/softmax.cu",
                 "csrc/gelu.cu",
+                "csrc/attention.cu",
             ],
             include_dirs=[os.path.join(root_dir, "csrc")],
             extra_compile_args={

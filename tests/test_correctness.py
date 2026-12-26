@@ -73,31 +73,49 @@ def test_relu_non_contiguous_and_boundaries():
         (64, 64, 64),
         (256, 256, 256),
         (17, 35, 29),
+        (133, 19, 131),
         (128, 512, 64),
         (1, 64, 1),
         (0, 16, 8),
         (8, 0, 8),
     ],
 )
-@pytest.mark.parametrize("tiled", [False, True])
-def test_matmul(m, k, n, tiled):
+@pytest.mark.parametrize(
+    "variant",
+    ["naive", "tiled", "reg_blocked", "vec4", "smem_padded", "double_buffered"],
+)
+def test_matmul(m, k, n, variant):
     import cuda_ops
 
     a = torch.randn(m, k, device="cuda", dtype=torch.float32)
     b = torch.randn(k, n, device="cuda", dtype=torch.float32)
     ref = torch.matmul(a, b)
-    out = cuda_ops.matmul(a, b, tiled=tiled)
+    out = cuda_ops.matmul(a, b, variant=variant)
     torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
 
 
-def test_matmul_non_contiguous():
+def test_matmul_non_contiguous_and_unaligned():
     import cuda_ops
 
-    a = torch.randn(48, 32, device="cuda", dtype=torch.float32).t()
-    b = torch.randn(64, 48, device="cuda", dtype=torch.float32).t()
-    ref = torch.matmul(a, b)
-    torch.testing.assert_close(cuda_ops.naive_matmul(a, b), ref, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(cuda_ops.tiled_matmul(a, b), ref, atol=1e-4, rtol=1e-4)
+    a_t = torch.randn(48, 32, device="cuda", dtype=torch.float32).t()
+    b_t = torch.randn(64, 48, device="cuda", dtype=torch.float32).t()
+    ref_t = torch.matmul(a_t, b_t)
+
+    # Misaligned base pointers (offset by 1 float = 4 bytes) with K, N divisible by 4.
+    a_unaligned = torch.randn(128 * 64 + 1, device="cuda", dtype=torch.float32)[1:].view(128, 64)
+    b_unaligned = torch.randn(64 * 128 + 1, device="cuda", dtype=torch.float32)[1:].view(64, 128)
+    ref_u = torch.matmul(a_unaligned, b_unaligned)
+
+    for variant in ("naive", "tiled", "reg_blocked", "vec4", "smem_padded", "double_buffered"):
+        torch.testing.assert_close(
+            cuda_ops.matmul(a_t, b_t, variant=variant), ref_t, atol=1e-4, rtol=1e-4
+        )
+        torch.testing.assert_close(
+            cuda_ops.matmul(a_unaligned, b_unaligned, variant=variant),
+            ref_u,
+            atol=1e-4,
+            rtol=1e-4,
+        )
 
 
 @pytest.mark.parametrize(
@@ -171,11 +189,21 @@ def _reference_transformer_block(block, x: torch.Tensor) -> torch.Tensor:
     return x + h
 
 
-def test_transformer_block():
+@pytest.mark.parametrize("use_flash_attention", [False, True])
+def test_transformer_block(use_flash_attention):
     from cuda_ops import TransformerBlock
 
     torch.manual_seed(0)
-    block = TransformerBlock(d_model=64, n_heads=4, mlp_ratio=4).cuda().eval()
+    block = (
+        TransformerBlock(
+            d_model=64,
+            n_heads=4,
+            mlp_ratio=4,
+            use_flash_attention=use_flash_attention,
+        )
+        .cuda()
+        .eval()
+    )
     x = torch.randn(2, 33, 64, device="cuda", dtype=torch.float32)
 
     with torch.no_grad():
@@ -183,3 +211,53 @@ def test_transformer_block():
         ref = _reference_transformer_block(block, x)
 
     torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2, 4, 128, 64),
+        (1, 2, 64, 128),
+        (2, 4, 33, 16),
+        (2, 3, 77, 48),
+        (1, 2, 19, 37),
+        (1, 2, 1025, 64),
+        (1, 1, 2048, 64),
+        (0, 4, 32, 64),
+        (2, 4, 0, 64),
+    ],
+)
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_flash_attention(shape, is_causal):
+    import cuda_ops
+
+    torch.manual_seed(42)
+    q = torch.randn(shape, device="cuda", dtype=torch.float32)
+    k = torch.randn(shape, device="cuda", dtype=torch.float32)
+    v = torch.randn(shape, device="cuda", dtype=torch.float32)
+
+    out = cuda_ops.flash_attention(q, k, v, is_causal=is_causal)
+    ref = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+    torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_flash_attention_cross_noncontig_and_scale():
+    import cuda_ops
+
+    torch.manual_seed(7)
+    # Non-contiguous (B, N, H, D) -> transpose(1, 2) -> (B, H, N, D) with N_q != N_kv.
+    q = torch.randn(2, 50, 4, 64, device="cuda", dtype=torch.float32).transpose(1, 2)
+    k = torch.randn(2, 90, 4, 64, device="cuda", dtype=torch.float32).transpose(1, 2)
+    v = torch.randn(2, 90, 4, 64, device="cuda", dtype=torch.float32).transpose(1, 2)
+
+    out = cuda_ops.flash_attention(q, k, v, scale=0.25, is_causal=False)
+    ref = F.scaled_dot_product_attention(q, k, v, scale=0.25, is_causal=False)
+    torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
+
+    # Large magnitude scores to stress online-softmax numerical stability + 3D input.
+    q3 = torch.randn(4, 129, 64, device="cuda", dtype=torch.float32) * 10.0
+    k3 = torch.randn(4, 129, 64, device="cuda", dtype=torch.float32) * 10.0
+    v3 = torch.randn(4, 129, 64, device="cuda", dtype=torch.float32)
+    out3 = cuda_ops.flash_attention(q3, k3, v3, is_causal=False)
+    ref3 = F.scaled_dot_product_attention(q3, k3, v3, is_causal=False)
+    torch.testing.assert_close(out3, ref3, atol=1e-4, rtol=1e-4)

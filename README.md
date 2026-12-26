@@ -4,16 +4,21 @@ FP32 CUDA kernels for core Transformer primitives packaged as an installable PyT
 
 ## Implemented Kernels
 
-- **GEMM (`csrc/matmul.cu`)**: General `M x K @ K x N` matrix multiplication in two variants:
+- **GEMM (`csrc/matmul.cu`)**: General `M x K @ K x N` matrix multiplication in six progressive variants:
   - `naive_matmul`: 1 thread per output element, reading `A` and `B` directly from global memory (`2K` global reads per output element).
-  - `tiled_matmul`: `16 x 16` shared-memory (`__shared__`) tiling along `K` with zero-padded boundary guards and two `__syncthreads()` barriers per tile step (load-to-compute RAW barrier, compute-to-next-load WAR barrier). Reduces global memory traffic by `16x`.
+  - `tiled_matmul`: `16 x 16` shared-memory (`__shared__`) tiling along `K` with zero-padded boundary guards and two `__syncthreads()` barriers per tile step. Reduces global memory traffic by `16x`.
+  - `reg_blocked_matmul`: `128 x 128` CTA tile (`16 x 16` threads, `kBK = 8`) with `8 x 8` 2D register blocking per thread (`2 x 2` grid of `4 x 4` sub-tiles) and scalar global loads.
+  - `vec4_matmul`: Adds 128-bit `float4` global-to-shared loads and `float4` stores to `C` (with automatic scalar fallback when unaligned or `K % 4 != 0` / `N % 4 != 0`).
+  - `smem_padded_matmul`: Transposes `As` into `As[8][132]` and pads `Bs` to `Bs[8][132]` (`+4` floats = 16-byte aligned padding) for bank-conflict-free `LDS.128` shared-memory fragment loads.
+  - `double_buffered_matmul`: Double-buffers `As[2][8][132]` and `Bs[2][8][132]` with register prefetching to overlap next-tile global loads with the 64 FMAs on the current tile (1 `__syncthreads()` per main-loop tile).
+- **FlashAttention-Style Fused Attention (`csrc/attention.cu`)**: Single-pass `softmax(QK^T / sqrt(d)) * V` without materializing the `N x N` score matrix. Tiles `Q` in shared memory (`kBr = 16`) and streams `K`/`V` tiles (`kBc = 32`), computing online softmax (`m`, `l`, output rescaling) via `__shfl_down_sync` and accumulating `P * V` via `__shfl_sync` into per-lane registers (`1 <= head_dim <= 128`, optional `is_causal`).
 - **Safe Softmax (`csrc/softmax.cu`)**: Row-wise numerically stable Softmax (`1` block of `256` threads per row, 3-pass shared-memory binary-tree reduction for `row_max`, `sum(exp(x - row_max))`, and normalization). Handles arbitrary leading dimensions and non-power-of-2 row widths, including GPT-2 vocabulary width (`N = 50257`).
 - **GELU (`csrc/gelu.cu`)**:
   - `gelu_exact`: Exact formulation via `erff`.
   - `gelu_tanh`: Tanh approximation.
   - `gelu_tanh_vec4`: 128-bit `float4` vectorized loads/stores (`LDG.E.128` / `STG.E.128`) with a scalar tail loop. Verifies 16-byte pointer alignment (`uintptr_t % 16 == 0`) on both input and output pointers and falls back to the scalar kernel on unaligned slices (e.g., `x[1:]`).
 - **Elementwise (`csrc/elementwise.cu`)**: `vector_add` and `relu` (`fmaxf(0.0f, x)`) with 64-bit element indexing.
-- **Transformer Block (`cuda_ops/transformer_block.py`)**: Minimal Pre-LN Attention + MLP forward pass chaining `tiled_matmul`, `softmax`, `gelu`, and `vector_add`.
+- **Transformer Block (`cuda_ops/transformer_block.py`)**: Minimal Pre-LN Attention + MLP forward pass supporting both `tiled_matmul` + `softmax` and `use_flash_attention=True`.
 
 ## Benchmark Results (Tesla T4, FP32)
 
@@ -30,6 +35,45 @@ Measured with CUDA 13.0 (`nvcc -O3`), `torch.backends.cuda.matmul.allow_tf32 = F
 ![FP32 GEMM Throughput](assets/matmul_gflops.png)
 
 **Analysis**: Shared-memory tiling gives a 1.40x-1.56x speedup over the naive global-memory kernel, but stalls at 6.0%-8.1% of T4 FP32 peak compared to cuBLAS (`~2.6-3.2` TFLOPS). Because each thread computes only one output element per `16 x 16` tile, the inner loop issues two shared-memory loads per FMA (low register arithmetic intensity and high LDS instruction overhead). Closing the gap to cuBLAS requires 2D register blocking (e.g., `8 x 8` outputs per thread), `float4` global-to-shared loads, shared-memory padding to avoid bank conflicts, and double-buffered prefetching.
+
+### GEMM Optimization Progression (Pending T4 Run)
+
+Run `python benchmarks/bench_kernels.py --json results.json` on the Tesla T4 and populate from `results.json`:
+
+| Size (`N`) | Naive (GFLOPS / % Peak) | Tiled (GFLOPS / % Peak) | Reg-Blocked (GFLOPS / % Peak) | Vec4 (GFLOPS / % Peak) | SMEM-Padded (GFLOPS / % Peak) | Double-Buffered (GFLOPS / % Peak) | PyTorch cuBLAS (GFLOPS / % Peak) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1024 | 421.7 / 5.2% | 658.7 / 8.1% | TBD | TBD | TBD | TBD | 2591.3 / 32.0% |
+| 2048 | 345.4 / 4.3% | 483.0 / 6.0% | TBD | TBD | TBD | TBD | 3213.4 / 39.7% |
+| 4096 | 355.4 / 4.4% | 520.5 / 6.4% | TBD | TBD | TBD | TBD | 3076.2 / 38.0% |
+
+### FlashAttention vs Naive Path & PyTorch SDPA (`B=4, H=8, D=64`, FP32, Pending T4 Run)
+
+| Seq Len (`N`) | Naive (ms) | FlashAttention (ms) | PyTorch SDPA (ms) | Score Matrix Avoided (MB) | Speedup vs Naive | % PyTorch SDPA |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 128 | TBD | TBD | TBD | 2.00 MB | TBD | TBD |
+| 512 | TBD | TBD | TBD | 32.00 MB | TBD | TBD |
+| 1024 | TBD | TBD | TBD | 128.00 MB | TBD | TBD |
+| 2048 | TBD | TBD | TBD | 512.00 MB | TBD | TBD |
+
+### Roofline Model & Nsight Compute Profiling
+
+- Generate the Tesla T4 FP32 log-log roofline chart (`8.1 TFLOPS` compute peak, `320 GB/s` DRAM peak, `~25.3 FLOP/byte` ridge point):
+
+```bash
+python benchmarks/roofline.py --input results.json --out assets/roofline_t4.png
+```
+
+- Capture Nsight Compute (`.ncu-rep`) profiles into `profiles/`:
+
+```bash
+./scripts/profile_ncu.sh
+```
+
+See [profiles/README.md](profiles/README.md) for the Nsight Compute metrics table (duration, DRAM throughput, FP32 compute, occupancy, and top warp stall reasons).
+
+## What I Tried and What Failed
+
+*(Populate with concrete Nsight Compute stall observations, failed kernel/tiling experiments, and honest tradeoffs once T4 profiling and benchmarks complete.)*
 
 ### Memory-Bound Operators (Safe Softmax, Vectorized GELU, ReLU)
 
@@ -74,11 +118,12 @@ Run correctness tests (covers boundary shapes, misaligned `float4` slices, non-c
 pytest -v
 ```
 
-Run benchmarks and regenerate plots:
+Run benchmarks, roofline model, and regenerate plots:
 
 ```bash
 python benchmarks/bench_kernels.py --json results.json
 python benchmarks/plot_results.py --input results.json
+python benchmarks/roofline.py --input results.json --out assets/roofline_t4.png
 ```
 
 Minimal Python API:
@@ -91,7 +136,12 @@ x = torch.randn(32, 1024, device="cuda", dtype=torch.float32)
 y = cuda_ops.gelu(x, approximate="tanh", vectorized=True)
 p = cuda_ops.softmax(x)
 
-block = cuda_ops.TransformerBlock(d_model=256, n_heads=4).cuda()
+q = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.float32)
+k = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.float32)
+v = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.float32)
+attn = cuda_ops.flash_attention(q, k, v, is_causal=False)
+
+block = cuda_ops.TransformerBlock(d_model=256, n_heads=4, use_flash_attention=True).cuda()
 out = block(torch.randn(2, 64, 256, device="cuda", dtype=torch.float32))
 ```
 
@@ -102,19 +152,27 @@ cuda-transformer-ops/
 ├── csrc/
 │   ├── common.cuh             # Shared check_cuda_launch() helper
 │   ├── bindings.cpp           # Single PYBIND11 module exposing all ops
-│   ├── matmul.cu              # Naive + Shared-Memory Tiled GEMM (general M x K x N)
+│   ├── matmul.cu              # Naive, Tiled, Reg-Blocked, Vec4, SMEM-Padded, Double-Buffered GEMM
 │   ├── softmax.cu             # Block-level shared-memory safe Softmax
 │   ├── gelu.cu                # Exact, Tanh, and 128-bit float4 vectorized GELU
-│   └── elementwise.cu         # ReLU and Vector Add
+│   ├── elementwise.cu         # ReLU and Vector Add
+│   └── attention.cu           # FlashAttention-style single-pass online-softmax fused attention
 ├── cuda_ops/
 │   ├── __init__.py            # Python API wrapping cuda_ops._C
 │   └── transformer_block.py   # Pre-LN Attention + MLP forward pass chaining custom ops
 ├── tests/
 │   └── test_correctness.py    # pytest suite covering all kernels + TransformerBlock
 ├── benchmarks/
-│   ├── bench_kernels.py       # Warmed-up CUDA Event benchmarks (ms, GFLOPS, GB/s)
-│   └── plot_results.py        # Matplotlib bar charts saved to assets/
-├── assets/                    # Generated PNG benchmark charts
+│   ├── bench_kernels.py       # Warmed-up CUDA Event benchmarks (ms, GFLOPS, GB/s, Attention)
+│   ├── plot_results.py        # Matplotlib bar charts saved to assets/
+│   ├── roofline.py            # Tesla T4 FP32 log-log roofline chart generator
+│   └── profile_target.py      # Single-launch Nsight Compute target driver
+├── scripts/
+│   ├── profile_ncu.sh         # Nsight Compute capture script (Linux T4)
+│   └── profile_ncu.ps1        # Nsight Compute capture script (Windows)
+├── profiles/
+│   └── README.md              # Nsight Compute metrics summary table & .ncu-rep artifacts
+├── assets/                    # Generated PNG benchmark & roofline charts
 ├── setup.py                   # Compiles extension via `pip install -e .`
 └── README.md
 ```
