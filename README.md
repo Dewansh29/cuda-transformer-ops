@@ -20,40 +20,73 @@ FP32 CUDA kernels for core Transformer primitives packaged as an installable PyT
 - **Elementwise (`csrc/elementwise.cu`)**: `vector_add` and `relu` (`fmaxf(0.0f, x)`) with 64-bit element indexing.
 - **Transformer Block (`cuda_ops/transformer_block.py`)**: Minimal Pre-LN Attention + MLP forward pass supporting both `tiled_matmul` + `softmax` and `use_flash_attention=True`.
 
+## Test Results (Tesla T4)
+
+| Item | Value |
+| :--- | :--- |
+| GPU | Tesla T4 (Turing, SM 7.5) |
+| Driver / CUDA | 580.82.07 / CUDA 13.0 (`nvcc -O3`) |
+| Python | 3.13 |
+| TF32 | Disabled (`torch.backends.cuda.matmul.allow_tf32 = False`) |
+| Timing | 50 warmup iterations, median over 100 timed iterations (`torch.cuda.Event`) |
+| `pytest` | **115 / 115 passed** |
+
 ## Benchmark Results (Tesla T4, FP32)
 
-Measured with CUDA 13.0 (`nvcc -O3`), `torch.backends.cuda.matmul.allow_tf32 = False`, 50 warmup iterations, and median over 100 timed iterations via `torch.cuda.Event`.
-
-### Matrix Multiplication (`N x N`)
-
-| Size (`N`) | PyTorch (ms) | Naive CUDA (ms) | Tiled CUDA (ms) | Tiled vs Naive | Tiled GFLOPS | PyTorch GFLOPS | % T4 Peak (Tiled) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1024 | 0.829 | 5.092 | 3.260 | 1.56x | 658.7 | 2591.3 | 8.1% |
-| 2048 | 5.346 | 49.741 | 35.570 | 1.40x | 483.0 | 3213.4 | 6.0% |
-| 4096 | 44.679 | 386.720 | 264.043 | 1.46x | 520.5 | 3076.2 | 6.4% |
-
-![FP32 GEMM Throughput](assets/matmul_gflops.png)
-
-**Analysis**: Shared-memory tiling gives a 1.40x-1.56x speedup over the naive global-memory kernel, but stalls at 6.0%-8.1% of T4 FP32 peak compared to cuBLAS (`~2.6-3.2` TFLOPS). Because each thread computes only one output element per `16 x 16` tile, the inner loop issues two shared-memory loads per FMA (low register arithmetic intensity and high LDS instruction overhead). Closing the gap to cuBLAS requires 2D register blocking (e.g., `8 x 8` outputs per thread), `float4` global-to-shared loads, shared-memory padding to avoid bank conflicts, and double-buffered prefetching.
-
-### GEMM Optimization Progression (Pending T4 Run)
-
-Run `python benchmarks/bench_kernels.py --json results.json` on the Tesla T4 and populate from `results.json`:
+### GEMM Optimization Progression (`N x N`)
 
 | Size (`N`) | Naive (GFLOPS / % Peak) | Tiled (GFLOPS / % Peak) | Reg-Blocked (GFLOPS / % Peak) | Vec4 (GFLOPS / % Peak) | SMEM-Padded (GFLOPS / % Peak) | Double-Buffered (GFLOPS / % Peak) | PyTorch cuBLAS (GFLOPS / % Peak) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1024 | 421.7 / 5.2% | 658.7 / 8.1% | TBD | TBD | TBD | TBD | 2591.3 / 32.0% |
-| 2048 | 345.4 / 4.3% | 483.0 / 6.0% | TBD | TBD | TBD | TBD | 3213.4 / 39.7% |
-| 4096 | 355.4 / 4.4% | 520.5 / 6.4% | TBD | TBD | TBD | TBD | 3076.2 / 38.0% |
+| 1024 | 498.6 / 6.16% (4.307 ms) | 781.1 / 9.64% (2.749 ms) | 2970.5 / 36.67% (0.723 ms) | 3755.3 / 46.36% (0.572 ms) | **3855.1 / 47.59% (0.557 ms)** | 3836.7 / 47.37% (0.560 ms) | 4224.4 / 52.15% (0.508 ms) |
+| 2048 | 426.1 / 5.26% (40.323 ms) | 645.6 / 7.97% (26.609 ms) | 3287.8 / 40.59% (5.225 ms) | 4036.3 / 49.83% (4.256 ms) | **4120.3 / 50.87% (4.170 ms)** | 4030.7 / 49.76% (4.262 ms) | 3936.4 / 48.60% (4.364 ms) |
+| 4096 | 392.5 / 4.85% (350.147 ms) | 540.7 / 6.68% (254.196 ms) | 2910.5 / 35.93% (47.222 ms) | 3410.3 / 42.10% (40.301 ms) | **3546.6 / 43.79% (38.752 ms)** | 3391.8 / 41.87% (40.521 ms) | 3997.8 / 49.36% (34.379 ms) |
 
-### FlashAttention vs Naive Path & PyTorch SDPA (`B=4, H=8, D=64`, FP32, Pending T4 Run)
+![FP32 GEMM Throughput](assets/matmul_gflops.png)
 
-| Seq Len (`N`) | Naive (ms) | FlashAttention (ms) | PyTorch SDPA (ms) | Score Matrix Avoided (MB) | Speedup vs Naive | % PyTorch SDPA |
+**Analysis:**
+- Moving from `16 x 16` shared-memory tiling (`1.38x`–`1.57x` over naive, 6.7%–9.6% of peak) to `8 x 8` 2D register blocking gives a **3.8x–5.4x** speedup over tiled (35.9%–40.6% of peak).
+- Adding `float4` loads/stores and `+4`-float bank-conflict-free padding (`smem_padded`) reaches **91.3% of cuBLAS at N=1024**, **104.7% of cuBLAS at N=2048** (1.05x faster), and **88.7% of cuBLAS at N=4096**. This is a **7.7x–9.7x** speedup over naive.
+
+### FlashAttention vs Naive Path & PyTorch SDPA (`B=4, H=8, D=64`, FP32)
+
+| Seq Len (`N`) | Naive (ms) | FlashAttention (ms) | PyTorch SDPA (ms) | Score Matrix Avoided | Speedup vs Naive | % PyTorch SDPA |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 128 | TBD | TBD | TBD | 2.00 MB | TBD | TBD |
-| 512 | TBD | TBD | TBD | 32.00 MB | TBD | TBD |
-| 1024 | TBD | TBD | TBD | 128.00 MB | TBD | TBD |
-| 2048 | TBD | TBD | TBD | 512.00 MB | TBD | TBD |
+| 128 | 1.985 | 0.186 | 0.070 | 2.00 MiB | **10.67x** | 37.4% |
+| 512 | 4.153 | 3.920 | 0.891 | 32.00 MiB | 1.06x | 22.7% |
+| 1024 | 15.593 | 15.925 | 3.214 | 128.00 MiB | 0.98x | 20.2% |
+| 2048 | 59.113 | 62.886 | 12.463 | 512.00 MiB | 0.94x | 19.8% |
+
+The 10.67x speedup at `N=128` is inflated by the naive path, which loops over heads in Python. A batched baseline is planned (see `docs/RESEARCH_PLAN.md`).
+
+### Memory-Bound Operators (Safe Softmax, Vectorized GELU, ReLU)
+
+Effective bandwidth uses logical DRAM traffic (`2 * numel * 4` bytes).
+
+| Kernel | Shape / Elements | PyTorch (ms) | Custom CUDA (ms) | Custom Eff. BW (GB/s) | PyTorch Eff. BW (GB/s) | % T4 DRAM Peak (Custom) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Safe Softmax | 1024 x 1024 | 0.041 | 0.048 | 174.9 | 204.8 | 54.7% |
+| Safe Softmax | 2048 x 2048 | 0.158 | **0.147** | **227.6** | 212.8 | 71.1% |
+| Safe Softmax | 4096 x 4096 | 0.672 | 0.899 | 149.4 | 199.9 | 46.7% |
+| Safe Softmax (GPT-2) | 64 x 50257 | 0.228 | 0.252 | 102.1 | 113.1 | 31.9% |
+| GELU (`float4`) | 1024 x 1024 | 0.039 | 0.039 | **216.5** | 215.0 | 67.7% |
+| GELU (`float4`) | 2048 x 2048 | 0.146 | **0.143** | **234.1** | 229.2 | 73.2% |
+| GELU (`float4`) | 4096 x 4096 | 0.570 | **0.558** | **240.7** | 235.3 | 75.2% |
+| ReLU | 100,000 | 0.0224 | **0.0200** | **39.9** | 35.7 | 12.5% |
+| ReLU | 10,000,000 | 0.3461 | **0.3237** | **247.2** | 231.1 | 77.3% |
+| ReLU | 100,000,000 | 3.4185 | **3.1979** | **250.2** | 234.0 | 78.2% |
+
+![Memory-Bound Kernel Bandwidth](assets/memory_bandwidth.png)
+
+**Analysis:**
+- **GELU (`float4`)** is slightly faster than PyTorch at all three square shapes, reaching 240.7 GB/s (75.2% of the T4's 320 GB/s DRAM peak) at 4096 x 4096.
+- **Safe Softmax** is faster than PyTorch only at 2048 x 2048. Its 3-pass structure reads each row from global memory three times, and at 64 x 50257 only 64 blocks run on 40 SMs.
+- **ReLU** is faster than PyTorch at all three sizes.
+
+### What I Tried and What Failed (Preliminary, pending Nsight Compute confirmation)
+
+- **Double-buffered GEMM trailed `smem_padded` at every tested size:** 0.5% slower at N=1024, 2.2% at N=2048, and 4.6% at N=4096. Register prefetching plus doubled shared-memory tiles (16.5 KiB) likely raise register pressure and reduce occupancy on Turing. Next step: confirm register counts with `nvcc --ptxas-options=-v` and occupancy with Nsight Compute.
+- **Single-pass FlashAttention regressed against naive for N >= 1024:** the 10.67x win at N=128 is mostly removed launch and Python overhead. Beyond N=512, the kernel reaches only 0.94x–0.98x of naive and about 20% of PyTorch SDPA. Likely causes: small `kBr=16` / `kBc=32` tiles, warp-shuffle P·V overhead, and online-softmax rescaling in FP32 without tensor cores.
+- **Safe Softmax loses bandwidth on wide rows** (149.4 GB/s at 4096 x 4096) and when launching few blocks (102.1 GB/s at 64 x 50257).
 
 ### Roofline Model & Nsight Compute Profiling
 
@@ -69,40 +102,7 @@ python benchmarks/roofline.py --input results.json --out assets/roofline_t4.png
 ./scripts/profile_ncu.sh
 ```
 
-See [profiles/README.md](profiles/README.md) for the Nsight Compute metrics table (duration, DRAM throughput, FP32 compute, occupancy, and top warp stall reasons).
-
-## What I Tried and What Failed
-
-*(Populate with concrete Nsight Compute stall observations, failed kernel/tiling experiments, and honest tradeoffs once T4 profiling and benchmarks complete.)*
-
-### Memory-Bound Operators (Safe Softmax, Vectorized GELU, ReLU)
-
-Effective bandwidth is computed from logical DRAM traffic (`2 * numel * 4` bytes for Softmax, GELU, and ReLU).
-
-| Kernel | Shape | PyTorch (ms) | Custom CUDA (ms) | Custom Eff. BW (GB/s) | PyTorch Eff. BW (GB/s) | % T4 DRAM Peak |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| Safe Softmax | 1024 x 1024 | 0.043 | 0.072 | 117.0 | 194.9 | 36.6% |
-| Safe Softmax | 2048 x 2048 | 0.158 | 0.211 | 159.2 | 212.5 | 49.7% |
-| Safe Softmax | 4096 x 4096 | 0.680 | 0.926 | 145.0 | 197.3 | 45.3% |
-| Safe Softmax (GPT-2) | 64 x 50257 | 0.227 | 0.379 | 68.0 | 113.5 | 21.2% |
-| GELU (`float4`) | 1024 x 1024 | 0.044 | 0.040 | 207.3 | 190.7 | 64.8% |
-| GELU (`float4`) | 2048 x 2048 | 0.145 | 0.141 | 237.4 | 230.8 | 74.2% |
-| GELU (`float4`) | 4096 x 4096 | 0.569 | 0.555 | 241.6 | 236.0 | 75.5% |
-
-![Memory-Bound Kernel Bandwidth](assets/memory_bandwidth.png)
-
-ReLU scaling (standalone `nvcc` binary without warmup vs warmed PyTorch `torch.relu`):
-
-| Elements (`N`) | Data Moved | Custom CUDA (ms) | Custom CUDA BW | PyTorch Median (ms) | PyTorch BW |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 100,000 | 0.8 MB | 0.1719 | 4.65 GB/s | 0.0226 | 35.40 GB/s |
-| 10,000,000 | 80 MB | 0.4749 | 168.46 GB/s | 0.3389 | 236.06 GB/s |
-| 100,000,000 | 800 MB | 3.2705 | 244.61 GB/s | 3.4640 | 230.95 GB/s |
-
-**Analysis**:
-- **GELU (`float4`)** reaches **241.6 GB/s** (75.5% of T4 DRAM peak) at `4096 x 4096`, slightly outperforming PyTorch across all three square shapes by issuing 128-bit memory transactions and keeping compute in registers.
-- **Safe Softmax** trails PyTorch because the 3-pass structure reads the input row three times from global memory (max, exp-sum, normalize) and uses `__syncthreads()` across all 8 warps at every tree-reduction step. At `64 x 50257`, launching only 64 thread blocks leaves SMs under-utilized on T4 (40 SMs). Switching to online softmax (`2` passes) and warp-shuffle (`__shfl_down_sync`) reductions would eliminate both the extra DRAM pass and most block barriers.
-- **ReLU** at `N = 100,000` in the standalone `nvcc` binary reflects un-warmed CUDA launch latency; at `N = 100,000,000` it saturates DRAM at **244.61 GB/s** (76.4% of T4 peak).
+See [profiles/README.md](profiles/README.md) for the Nsight Compute metrics table. It is not yet filled in.
 
 ## Build and Usage
 
